@@ -34,8 +34,8 @@ jobs:
               applicationId 'com.mylock'
               minSdk 30
               targetSdk 34
-              versionCode 1
-              versionName '1.0'
+              versionCode 2
+              versionName '1.1'
             }
             compileOptions {
               sourceCompatibility JavaVersion.VERSION_17
@@ -75,9 +75,11 @@ jobs:
           <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
           <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"/>
           <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
+          <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"/>
           <application android:label="My Lock" android:icon="@drawable/icon"
             android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
-          <activity android:name=".Setup" android:exported="true">
+          <activity android:name=".Setup" android:exported="true"
+            android:excludeFromRecents="true">
           <intent-filter>
           <action android:name="android.intent.action.MAIN"/>
           <category android:name="android.intent.category.LAUNCHER"/>
@@ -101,12 +103,24 @@ jobs:
 
           cat > $J/Boot.java <<'EOF'
           package com.mylock;
+          import android.app.*;
           import android.content.*;
+          import android.os.SystemClock;
           public class Boot extends BroadcastReceiver {
+            static void plan(Context x, long ms) {
+              x.getSystemService(AlarmManager.class).setAndAllowWhileIdle(
+                AlarmManager.ELAPSED_REALTIME_WAKEUP, SystemClock.elapsedRealtime() + ms,
+                PendingIntent.getBroadcast(x, 0, new Intent(x, Boot.class),
+                  PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT));
+            }
             @Override public void onReceive(Context x, Intent i) {
-              if (Intent.ACTION_BOOT_COMPLETED.equals(i.getAction())
-                  && x.getSharedPreferences("lock", 0).getBoolean("on", false))
+              if (!x.getSharedPreferences("lock", 0).getBoolean("on", false)) return;
+              plan(x, 15 * 60000L);
+              try {
                 x.startForegroundService(new Intent(x, Guard.class));
+              } catch (Exception e) {
+                android.util.Log.w("MyLock", "Restart failed", e);
+              }
             }
           }
           EOF
@@ -131,18 +145,26 @@ jobs:
               super.onCreate();
               getSystemService(NotificationManager.class).createNotificationChannel(
                 new NotificationChannel("lock", "Lock screen", NotificationManager.IMPORTANCE_MIN));
+              registerReceiver(off, new IntentFilter(Intent.ACTION_SCREEN_OFF));
+            }
+            @Override public int onStartCommand(Intent i, int f, int id) {
               Notification n = new Notification.Builder(this, "lock")
                 .setSmallIcon(R.drawable.lock)
                 .setContentTitle("My Lock is on")
+                .setOngoing(true)
                 .setContentIntent(PendingIntent.getActivity(this, 0,
                   new Intent(this, Setup.class), PendingIntent.FLAG_IMMUTABLE))
                 .build();
               if (Build.VERSION.SDK_INT >= 34)
                 startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
               else startForeground(1, n);
-              registerReceiver(off, new IntentFilter(Intent.ACTION_SCREEN_OFF));
+              Boot.plan(this, 15 * 60000L);
+              return START_STICKY;
             }
-            @Override public int onStartCommand(Intent i, int f, int id) { return START_STICKY; }
+            @Override public void onTaskRemoved(Intent i) {
+              Boot.plan(this, 1000);
+              super.onTaskRemoved(i);
+            }
             @Override public void onDestroy() { unregisterReceiver(off); super.onDestroy(); }
             @Override public IBinder onBind(Intent i) { return null; }
           }
@@ -171,13 +193,19 @@ jobs:
               b.setOnClickListener(v -> r.run());
               box.addView(b);
             }
-            void overlay() {
-              startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                Uri.parse("package:" + getPackageName())));
+            void settings(String action) {
+              try {
+                startActivity(new Intent(action, Uri.parse("package:" + getPackageName())));
+              } catch (Exception e) {
+                say("Could not open that setting");
+              }
             }
+            void overlay() { settings(Settings.ACTION_MANAGE_OVERLAY_PERMISSION); }
             @Override protected void onCreate(Bundle b) {
               super.onCreate(b);
               SharedPreferences s = getSharedPreferences("lock", 0);
+              if (s.getBoolean("on", false) && Settings.canDrawOverlays(this))
+                startForegroundService(new Intent(this, Guard.class));
               LinearLayout box = new LinearLayout(this);
               box.setOrientation(LinearLayout.VERTICAL);
               box.setPadding(50, 120, 50, 80);
@@ -187,7 +215,11 @@ jobs:
                   ? new String[]{"android.permission.ACCESS_COARSE_LOCATION",
                       "android.permission.POST_NOTIFICATIONS"}
                   : new String[]{"android.permission.ACCESS_COARSE_LOCATION"}, 1));
-              button(box, "3. Choose background photo", () -> startActivityForResult(
+              button(box, "3. Allow always running (battery)",
+                () -> settings(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS));
+              button(box, "4. Open app settings (autostart)",
+                () -> settings(Settings.ACTION_APPLICATION_DETAILS_SETTINGS));
+              button(box, "5. Choose background photo", () -> startActivityForResult(
                 new Intent(Intent.ACTION_OPEN_DOCUMENT)
                   .addCategory(Intent.CATEGORY_OPENABLE).setType("image/*"), 5));
               TextView t = new TextView(this);
@@ -205,8 +237,8 @@ jobs:
               g.check(s.getInt("color", 1) + 1);
               g.setOnCheckedChangeListener((v, id) -> s.edit().putInt("color", id - 1).apply());
               box.addView(g);
-              button(box, "4. Preview", () -> startActivity(new Intent(this, Lock.class)));
-              button(box, "5. Turn ON", () -> {
+              button(box, "6. Preview", () -> startActivity(new Intent(this, Lock.class)));
+              button(box, "7. Turn ON", () -> {
                 if (!Settings.canDrawOverlays(this)) {
                   say("First allow My Lock to display over other apps");
                   overlay();
