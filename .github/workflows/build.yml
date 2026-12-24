@@ -1,0 +1,333 @@
+name: Build
+on: [push, workflow_dispatch]
+permissions:
+  contents: write
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Build APK
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          R=src/main/res
+          J=src/main/java/com/mywidgets
+          mkdir -p $R/xml $R/layout $R/drawable $J
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = 'MyWidgets'
+          EOF
+
+          cat > build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.7.3' }
+          android {
+            namespace 'com.mywidgets'
+            compileSdk 35
+            defaultConfig {
+              applicationId 'com.mywidgets'
+              minSdk 26
+              targetSdk 34
+              versionCode 1
+              versionName '1.0'
+            }
+            compileOptions {
+              sourceCompatibility JavaVersion.VERSION_17
+              targetCompatibility JavaVersion.VERSION_17
+            }
+          }
+          EOF
+
+          NS='xmlns:android="http://schemas.android.com/apk/res/android"'
+
+          cat > $R/drawable/bg.xml <<EOF
+          <shape $NS>
+            <solid android:color="#73202024"/>
+            <corners android:radius="26dp"/>
+            <stroke android:width="1dp" android:color="#40FFFFFF"/>
+          </shape>
+          EOF
+
+          cat > $R/drawable/icon.xml <<EOF
+          <vector $NS android:width="48dp" android:height="48dp"
+            android:viewportWidth="48" android:viewportHeight="48">
+            <path android:fillColor="#26262B" android:pathData="M0,0h48v48h-48z"/>
+            <path android:fillColor="#F3EDE4" android:pathData="M11,13h5v22h-5z M20,13h5v22h-5z M30,13h8v8h-8z M30,27h8v8h-8z"/>
+          </vector>
+          EOF
+
+          CLOCK='android:format12Hour="hh mm" android:format24Hour="HH mm" android:gravity="center" android:maxLines="1" android:includeFontPadding="false" android:fontFamily="sans-serif-condensed" android:textColor="#F3EDE4" android:autoSizeTextType="uniform" android:autoSizeMinTextSize="16sp"'
+          BOX='android:id="@+id/root" android:layout_width="match_parent" android:layout_height="match_parent" android:background="@drawable/bg" android:padding="12dp"'
+
+          cat > $R/layout/clockcal.xml <<EOF
+          <LinearLayout $NS $BOX android:orientation="horizontal">
+            <TextClock android:layout_width="0dp" android:layout_height="match_parent"
+              android:layout_weight="1" $CLOCK android:textStyle="bold"
+              android:textScaleX="0.55" android:autoSizeMaxTextSize="150sp"/>
+            <ImageView android:id="@+id/img" android:layout_width="0dp"
+              android:layout_height="match_parent" android:layout_weight="1"
+              android:scaleType="fitCenter"/>
+          </LinearLayout>
+          EOF
+
+          cat > $R/layout/clock.xml <<EOF
+          <FrameLayout $NS $BOX>
+            <TextClock android:layout_width="match_parent" android:layout_height="match_parent"
+              $CLOCK android:textStyle="bold" android:textScaleX="0.55"
+              android:autoSizeMaxTextSize="150sp"/>
+          </FrameLayout>
+          EOF
+
+          cat > $R/layout/img.xml <<EOF
+          <FrameLayout $NS $BOX>
+            <ImageView android:id="@+id/img" android:layout_width="match_parent"
+              android:layout_height="match_parent" android:scaleType="fitCenter"/>
+          </FrameLayout>
+          EOF
+
+          {
+          echo "<LinearLayout $NS $BOX android:orientation=\"horizontal\">"
+          while read CITY ZONE; do
+          cat <<EOF
+            <LinearLayout android:layout_width="0dp" android:layout_height="match_parent"
+              android:layout_weight="1" android:orientation="vertical" android:gravity="center">
+              <TextClock android:layout_width="match_parent" android:layout_height="0dp"
+                android:layout_weight="1" $CLOCK android:textStyle="bold"
+                android:textScaleX="0.7" android:autoSizeMaxTextSize="60sp"
+                android:timeZone="$ZONE"/>
+              <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:gravity="center" android:textColor="#B8F3EDE4"
+                android:textSize="12sp" android:text="$CITY"/>
+            </LinearLayout>
+          EOF
+          done <<'EOF'
+          Makkah Asia/Riyadh
+          London Europe/London
+          Tokyo Asia/Tokyo
+          EOF
+          echo "</LinearLayout>"
+          } > $R/layout/world.xml
+
+          REC=""
+          while read C LABEL LAY W H; do
+          cat > $R/xml/${C,,}.xml <<EOF
+          <appwidget-provider $NS
+            android:minWidth="$((W*70-30))dp" android:minHeight="$((H*70-30))dp"
+            android:targetCellWidth="$W" android:targetCellHeight="$H"
+            android:updatePeriodMillis="1800000"
+            android:initialLayout="@layout/$LAY"
+            android:previewImage="@drawable/icon"
+            android:resizeMode="horizontal|vertical"
+            android:widgetCategory="home_screen"/>
+          EOF
+          REC="$REC
+          <receiver android:name=\".W\$$C\" android:exported=\"true\" android:label=\"${LABEL//_/ }\">
+          <intent-filter>
+          <action android:name=\"android.appwidget.action.APPWIDGET_UPDATE\"/>
+          <action android:name=\"android.intent.action.TIME_SET\"/>
+          <action android:name=\"android.intent.action.TIMEZONE_CHANGED\"/>
+          </intent-filter>
+          <meta-data android:name=\"android.appwidget.provider\" android:resource=\"@xml/${C,,}\"/>
+          </receiver>"
+          done <<'EOF'
+          ClockCal Clock_and_Calendar clockcal 4 2
+          Clock Clock clock 2 2
+          Cal Calendar img 2 2
+          Battery Battery img 2 2
+          Today Today img 2 2
+          Year Year_Progress img 2 2
+          World World_Clock world 4 2
+          EOF
+
+          cat > src/main/AndroidManifest.xml <<EOF
+          <manifest $NS>
+          <application android:label="My Widgets" android:icon="@drawable/icon"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+          <activity android:name=".MainActivity" android:exported="true">
+          <intent-filter>
+          <action android:name="android.intent.action.MAIN"/>
+          <category android:name="android.intent.category.LAUNCHER"/>
+          </intent-filter>
+          </activity>
+          $REC
+          </application>
+          </manifest>
+          EOF
+
+          cat > $J/MainActivity.java <<'EOF'
+          package com.mywidgets;
+          import android.app.Activity;
+          import android.appwidget.AppWidgetManager;
+          import android.content.ComponentName;
+          import android.os.Bundle;
+          import android.widget.*;
+          public class MainActivity extends Activity {
+            static final Class<?>[] ALL = {W.ClockCal.class, W.Clock.class, W.Cal.class,
+              W.Battery.class, W.Today.class, W.Year.class, W.World.class};
+            static final String[] NAMES = {"Clock + Calendar", "Clock", "Calendar",
+              "Battery", "Today", "Year Progress", "World Clock"};
+            @Override protected void onCreate(Bundle b) {
+              super.onCreate(b);
+              LinearLayout box = new LinearLayout(this);
+              box.setOrientation(LinearLayout.VERTICAL);
+              box.setPadding(50, 120, 50, 50);
+              TextView t = new TextView(this);
+              t.setText("Tap a widget to add it");
+              t.setTextSize(24);
+              t.setPadding(0, 0, 0, 40);
+              box.addView(t);
+              AppWidgetManager m = getSystemService(AppWidgetManager.class);
+              for (int i = 0; i < ALL.length; i++) {
+                final Class<?> c = ALL[i];
+                Button btn = new Button(this);
+                btn.setText(NAMES[i]);
+                btn.setOnClickListener(v -> {
+                  if (!m.isRequestPinAppWidgetSupported()
+                      || !m.requestPinAppWidget(new ComponentName(this, c), null, null))
+                    Toast.makeText(this, "Long-press the Home Screen, then choose Widgets",
+                      Toast.LENGTH_LONG).show();
+                });
+                box.addView(btn);
+              }
+              ScrollView s = new ScrollView(this);
+              s.addView(box);
+              setContentView(s);
+            }
+          }
+          EOF
+
+          cat > $J/W.java <<'EOF'
+          package com.mywidgets;
+          import android.app.AlarmManager;
+          import android.app.PendingIntent;
+          import android.appwidget.AppWidgetManager;
+          import android.appwidget.AppWidgetProvider;
+          import android.content.*;
+          import android.graphics.*;
+          import android.os.BatteryManager;
+          import android.widget.RemoteViews;
+          import java.text.SimpleDateFormat;
+          import java.util.*;
+          public class W extends AppWidgetProvider {
+            static final int INK = 0xFFF3EDE4, DIM = 0x99F3EDE4, TRACK = 0x33FFFFFF;
+            int layout() { return R.layout.img; }
+            int kind() { return 0; }
+
+            public static class ClockCal extends W {
+              int layout() { return R.layout.clockcal; }
+              int kind() { return 1; }
+            }
+            public static class Clock extends W { int layout() { return R.layout.clock; } }
+            public static class World extends W { int layout() { return R.layout.world; } }
+            public static class Cal extends W { int kind() { return 1; } }
+            public static class Battery extends W { int kind() { return 2; } }
+            public static class Today extends W { int kind() { return 3; } }
+            public static class Year extends W { int kind() { return 4; } }
+
+            @Override public void onReceive(Context x, Intent in) {
+              super.onReceive(x, in);
+              String a = in.getAction();
+              if ("refresh".equals(a) || Intent.ACTION_TIME_CHANGED.equals(a)
+                  || Intent.ACTION_TIMEZONE_CHANGED.equals(a)) {
+                AppWidgetManager m = AppWidgetManager.getInstance(x);
+                int[] ids = m.getAppWidgetIds(new ComponentName(x, getClass()));
+                if (ids.length > 0) onUpdate(x, m, ids);
+              }
+            }
+
+            @Override public void onUpdate(Context x, AppWidgetManager m, int[] ids) {
+              RemoteViews v = new RemoteViews(x.getPackageName(), layout());
+              PendingIntent p = PendingIntent.getBroadcast(x, 0,
+                new Intent(x, getClass()).setAction("refresh"),
+                PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+              v.setOnClickPendingIntent(R.id.root, p);
+              if (kind() > 0) {
+                v.setImageViewBitmap(R.id.img, draw(x, kind()));
+                Calendar n = Calendar.getInstance();
+                n.add(Calendar.DATE, 1);
+                n.set(Calendar.HOUR_OF_DAY, 0);
+                n.set(Calendar.MINUTE, 0);
+                n.set(Calendar.SECOND, 5);
+                x.getSystemService(AlarmManager.class)
+                  .set(AlarmManager.RTC, n.getTimeInMillis(), p);
+              }
+              m.updateAppWidget(ids, v);
+            }
+
+            static void text(Canvas c, String s, float px, float py, float size, int color) {
+              Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+              p.setTypeface(Typeface.create("sans-serif-condensed", Typeface.BOLD));
+              p.setTextAlign(Paint.Align.CENTER);
+              p.setTextSize(size);
+              p.setColor(color);
+              c.drawText(s, px, py, p);
+            }
+
+            static String fmt(String f) {
+              return new SimpleDateFormat(f, Locale.ENGLISH).format(new Date()).toUpperCase(Locale.ENGLISH);
+            }
+
+            static Bitmap draw(Context x, int kind) {
+              Bitmap b = Bitmap.createBitmap(480, 480, Bitmap.Config.ARGB_8888);
+              Canvas c = new Canvas(b);
+              Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+              Calendar k = Calendar.getInstance();
+              int day = k.get(Calendar.DAY_OF_MONTH);
+              if (kind == 1) {
+                text(c, fmt("MMMM"), 240, 46, 46, INK);
+                String[] d = {"S", "M", "T", "W", "T", "F", "S"};
+                for (int i = 0; i < 7; i++) text(c, d[i], 36 + i * 68, 108, 34, DIM);
+                int count = k.getActualMaximum(Calendar.DAY_OF_MONTH);
+                k.set(Calendar.DAY_OF_MONTH, 1);
+                int start = k.get(Calendar.DAY_OF_WEEK) - 1;
+                for (int i = 1; i <= count; i++) {
+                  int cell = start + i - 1;
+                  float px = 36 + (cell % 7) * 68, py = 168 + (cell / 7) * 58;
+                  if (i == day) {
+                    p.setColor(INK);
+                    c.drawCircle(px, py - 13, 30, p);
+                  }
+                  text(c, "" + i, px, py, 37, i == day ? 0xFF202024 : INK);
+                }
+              } else if (kind == 2) {
+                int level = x.getSystemService(BatteryManager.class)
+                  .getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY);
+                RectF r = new RectF(50, 50, 430, 430);
+                p.setStyle(Paint.Style.STROKE);
+                p.setStrokeWidth(38);
+                p.setStrokeCap(Paint.Cap.ROUND);
+                p.setColor(TRACK);
+                c.drawArc(r, 0, 360, false, p);
+                p.setColor(level <= 20 ? 0xFFFF6B5E : 0xFF6BDB82);
+                c.drawArc(r, -90, 3.6f * level, false, p);
+                text(c, level + "%", 240, 262, 112, INK);
+                text(c, "BATTERY", 240, 320, 38, DIM);
+              } else if (kind == 3) {
+                text(c, fmt("EEEE"), 240, 80, 56, 0xFFFF8A75);
+                text(c, "" + day, 240, 350, 300, INK);
+                text(c, fmt("MMMM yyyy"), 240, 440, 48, DIM);
+              } else {
+                int done = k.get(Calendar.DAY_OF_YEAR);
+                int all = k.getActualMaximum(Calendar.DAY_OF_YEAR);
+                text(c, "" + k.get(Calendar.YEAR), 240, 90, 64, DIM);
+                text(c, (done * 100 / all) + "%", 240, 260, 160, INK);
+                p.setColor(TRACK);
+                c.drawRoundRect(30, 310, 450, 346, 18, 18, p);
+                p.setColor(INK);
+                c.drawRoundRect(30, 310, 30 + Math.max(36f, 420f * done / all), 346, 18, 18, p);
+                text(c, (all - done) + " DAYS LEFT", 240, 420, 44, DIM);
+              }
+              return b;
+            }
+          }
+          EOF
+
+          export JAVA_HOME=$JAVA_HOME_17_X64
+          curl -fsSLo /tmp/g.zip https://services.gradle.org/distributions/gradle-8.9-bin.zip
+          unzip -q /tmp/g.zip -d /tmp
+          /tmp/gradle-8.9/bin/gradle assembleDebug --no-daemon
+          cp build/outputs/apk/debug/*.apk MyWidgets.apk
+          gh release create "v$GITHUB_RUN_NUMBER" MyWidgets.apk --repo "$GITHUB_REPOSITORY" --title "My Widgets $GITHUB_RUN_NUMBER" --notes "APK"
