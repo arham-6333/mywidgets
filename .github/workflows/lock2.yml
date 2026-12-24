@@ -1,0 +1,627 @@
+name: Lock
+on:
+  workflow_dispatch:
+  push:
+    paths: ['.github/workflows/lock.yml']
+permissions:
+  contents: write
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Build APK
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          R=src/main/res
+          J=src/main/java/com/mylock
+          mkdir -p $R/drawable $J
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = 'MyLock'
+          EOF
+
+          cat > build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.7.3' }
+          android {
+            namespace 'com.mylock'
+            compileSdk 35
+            defaultConfig {
+              applicationId 'com.mylock'
+              minSdk 30
+              targetSdk 34
+              versionCode 2
+              versionName '1.1'
+            }
+            compileOptions {
+              sourceCompatibility JavaVersion.VERSION_17
+              targetCompatibility JavaVersion.VERSION_17
+            }
+          }
+          EOF
+
+          NS='xmlns:android="http://schemas.android.com/apk/res/android"'
+          while read FILE SHAPE; do
+          cat > $R/drawable/$FILE.xml <<EOF
+          <vector $NS android:width="24dp" android:height="24dp"
+            android:viewportWidth="24" android:viewportHeight="24">
+            <path android:fillColor="#FFFFFF" android:fillType="evenOdd" android:pathData="$SHAPE"/>
+          </vector>
+          EOF
+          done <<'EOF'
+          torch M6,2h12v3H6z M6,7h12l-3,4v11H9V11z
+          camera M9,4L7,6H4c-1.1,0 -2,0.9 -2,2v10c0,1.1 0.9,2 2,2h16c1.1,0 2,-0.9 2,-2V8c0,-1.1 -0.9,-2 -2,-2h-3l-2,-2H9z M12,17a4,4 0,1 1,0 -8a4,4 0,1 1,0 8z
+          lock M6,10V8a6,6 0,0 1,12 0v2h2v12H4V10z M8.5,10h7V8a3.5,3.5 0,0 0,-7 0z
+          EOF
+
+          cat > $R/drawable/icon.xml <<EOF
+          <layer-list $NS>
+            <item><shape><solid android:color="#26262B"/></shape></item>
+            <item android:drawable="@drawable/lock" android:gravity="center"
+              android:width="28dp" android:height="28dp"/>
+          </layer-list>
+          EOF
+
+          cat > src/main/AndroidManifest.xml <<EOF
+          <manifest $NS>
+          <uses-permission android:name="android.permission.INTERNET"/>
+          <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION"/>
+          <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+          <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+          <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+          <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"/>
+          <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
+          <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"/>
+          <application android:label="My Lock" android:icon="@drawable/icon"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+          <activity android:name=".Setup" android:exported="true"
+            android:excludeFromRecents="true">
+          <intent-filter>
+          <action android:name="android.intent.action.MAIN"/>
+          <category android:name="android.intent.category.LAUNCHER"/>
+          </intent-filter>
+          </activity>
+          <activity android:name=".Lock" android:exported="false"
+            android:showWhenLocked="true" android:excludeFromRecents="true"
+            android:launchMode="singleInstance" android:taskAffinity=""
+            android:screenOrientation="portrait"/>
+          <service android:name=".Guard" android:exported="false"
+            android:foregroundServiceType="specialUse">
+          <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+            android:value="Shows the custom lock screen when the display turns off"/>
+          </service>
+          <receiver android:name=".Boot" android:exported="true">
+          <intent-filter><action android:name="android.intent.action.BOOT_COMPLETED"/></intent-filter>
+          </receiver>
+          </application>
+          </manifest>
+          EOF
+
+          cat > $J/Boot.java <<'EOF'
+          package com.mylock;
+          import android.app.*;
+          import android.content.*;
+          import android.os.SystemClock;
+          public class Boot extends BroadcastReceiver {
+            static void plan(Context x, long ms) {
+              x.getSystemService(AlarmManager.class).setAndAllowWhileIdle(
+                AlarmManager.ELAPSED_REALTIME_WAKEUP, SystemClock.elapsedRealtime() + ms,
+                PendingIntent.getBroadcast(x, 0, new Intent(x, Boot.class),
+                  PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT));
+            }
+            @Override public void onReceive(Context x, Intent i) {
+              if (!x.getSharedPreferences("lock", 0).getBoolean("on", false)) return;
+              plan(x, 15 * 60000L);
+              try {
+                x.startForegroundService(new Intent(x, Guard.class));
+              } catch (Exception e) {
+                android.util.Log.w("MyLock", "Restart failed", e);
+              }
+            }
+          }
+          EOF
+
+          cat > $J/Guard.java <<'EOF'
+          package com.mylock;
+          import android.app.*;
+          import android.content.*;
+          import android.content.pm.ServiceInfo;
+          import android.media.AudioManager;
+          import android.os.Build;
+          import android.os.IBinder;
+          public class Guard extends Service {
+            final BroadcastReceiver off = new BroadcastReceiver() {
+              @Override public void onReceive(Context x, Intent i) {
+                if (getSystemService(AudioManager.class).getMode() != AudioManager.MODE_NORMAL) return;
+                startActivity(new Intent(Guard.this, Lock.class)
+                  .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_NO_ANIMATION));
+              }
+            };
+            @Override public void onCreate() {
+              super.onCreate();
+              getSystemService(NotificationManager.class).createNotificationChannel(
+                new NotificationChannel("lock", "Lock screen", NotificationManager.IMPORTANCE_MIN));
+              registerReceiver(off, new IntentFilter(Intent.ACTION_SCREEN_OFF));
+            }
+            @Override public int onStartCommand(Intent i, int f, int id) {
+              Notification n = new Notification.Builder(this, "lock")
+                .setSmallIcon(R.drawable.lock)
+                .setContentTitle("My Lock is on")
+                .setOngoing(true)
+                .setContentIntent(PendingIntent.getActivity(this, 0,
+                  new Intent(this, Setup.class), PendingIntent.FLAG_IMMUTABLE))
+                .build();
+              if (Build.VERSION.SDK_INT >= 34)
+                startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+              else startForeground(1, n);
+              Boot.plan(this, 15 * 60000L);
+              return START_STICKY;
+            }
+            @Override public void onTaskRemoved(Intent i) {
+              Boot.plan(this, 1000);
+              super.onTaskRemoved(i);
+            }
+            @Override public void onDestroy() { unregisterReceiver(off); super.onDestroy(); }
+            @Override public IBinder onBind(Intent i) { return null; }
+          }
+          EOF
+
+          cat > $J/Setup.java <<'EOF'
+          package com.mylock;
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.graphics.Bitmap;
+          import android.graphics.ImageDecoder;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.provider.Settings;
+          import android.widget.*;
+          import java.io.File;
+          import java.io.FileOutputStream;
+          public class Setup extends Activity {
+            static final String[] NAMES = {"Cream", "Red", "Ice blue", "Lime"};
+            void say(String s) { Toast.makeText(this, s, Toast.LENGTH_LONG).show(); }
+            void button(LinearLayout box, String s, Runnable r) {
+              Button b = new Button(this);
+              b.setText(s);
+              b.setOnClickListener(v -> r.run());
+              box.addView(b);
+            }
+            void settings(String action) {
+              try {
+                startActivity(new Intent(action, Uri.parse("package:" + getPackageName())));
+              } catch (Exception e) {
+                say("Could not open that setting");
+              }
+            }
+            void overlay() { settings(Settings.ACTION_MANAGE_OVERLAY_PERMISSION); }
+            @Override protected void onCreate(Bundle b) {
+              super.onCreate(b);
+              SharedPreferences s = getSharedPreferences("lock", 0);
+              if (s.getBoolean("on", false) && Settings.canDrawOverlays(this))
+                startForegroundService(new Intent(this, Guard.class));
+              LinearLayout box = new LinearLayout(this);
+              box.setOrientation(LinearLayout.VERTICAL);
+              box.setPadding(50, 120, 50, 80);
+              button(box, "1. Allow display over other apps", this::overlay);
+              button(box, "2. Allow weather and notifications", () -> requestPermissions(
+                Build.VERSION.SDK_INT >= 33
+                  ? new String[]{"android.permission.ACCESS_COARSE_LOCATION",
+                      "android.permission.POST_NOTIFICATIONS"}
+                  : new String[]{"android.permission.ACCESS_COARSE_LOCATION"}, 1));
+              button(box, "3. Allow always running (battery)",
+                () -> settings(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS));
+              button(box, "4. Open app settings (autostart)",
+                () -> settings(Settings.ACTION_APPLICATION_DETAILS_SETTINGS));
+              button(box, "5. Choose background photo", () -> startActivityForResult(
+                new Intent(Intent.ACTION_OPEN_DOCUMENT)
+                  .addCategory(Intent.CATEGORY_OPENABLE).setType("image/*"), 5));
+              TextView t = new TextView(this);
+              t.setText("Minutes colour");
+              t.setTextSize(20);
+              t.setPadding(0, 40, 0, 10);
+              box.addView(t);
+              RadioGroup g = new RadioGroup(this);
+              for (int i = 0; i < NAMES.length; i++) {
+                RadioButton r = new RadioButton(this);
+                r.setId(i + 1);
+                r.setText(NAMES[i]);
+                g.addView(r);
+              }
+              g.check(s.getInt("color", 1) + 1);
+              g.setOnCheckedChangeListener((v, id) -> s.edit().putInt("color", id - 1).apply());
+              box.addView(g);
+              button(box, "6. Preview", () -> startActivity(new Intent(this, Lock.class)));
+              button(box, "7. Turn ON", () -> {
+                if (!Settings.canDrawOverlays(this)) {
+                  say("First allow My Lock to display over other apps");
+                  overlay();
+                  return;
+                }
+                s.edit().putBoolean("on", true).apply();
+                startForegroundService(new Intent(this, Guard.class));
+                say("On. Lock your phone to try it");
+              });
+              button(box, "Turn OFF", () -> {
+                s.edit().putBoolean("on", false).apply();
+                stopService(new Intent(this, Guard.class));
+                say("Off");
+              });
+              TextView c = new TextView(this);
+              c.setText("Weather data by Open-Meteo.com");
+              c.setPadding(0, 40, 0, 0);
+              box.addView(c);
+              ScrollView v = new ScrollView(this);
+              v.addView(box);
+              setContentView(v);
+            }
+            @Override protected void onActivityResult(int q, int r, Intent d) {
+              super.onActivityResult(q, r, d);
+              if (q != 5 || r != RESULT_OK || d == null || d.getData() == null) return;
+              try {
+                Bitmap p = ImageDecoder.decodeBitmap(
+                  ImageDecoder.createSource(getContentResolver(), d.getData()), (dec, info, src) -> {
+                    int w = info.getSize().getWidth(), h = info.getSize().getHeight();
+                    float z = Math.max(1f, Math.min(w / 1080f, h / 2400f));
+                    dec.setTargetSize(Math.max(1, (int) (w / z)), Math.max(1, (int) (h / z)));
+                    dec.setAllocator(ImageDecoder.ALLOCATOR_SOFTWARE);
+                  });
+                try (FileOutputStream o = new FileOutputStream(new File(getFilesDir(), "bg.jpg"))) {
+                  p.compress(Bitmap.CompressFormat.JPEG, 92, o);
+                }
+                say("Photo saved");
+              } catch (Exception e) {
+                say("Could not open that photo");
+              }
+            }
+          }
+          EOF
+
+          cat > $J/Lock.java <<'EOF'
+          package com.mylock;
+          import android.app.Activity;
+          import android.app.KeyguardManager;
+          import android.content.*;
+          import android.content.pm.PackageManager;
+          import android.graphics.*;
+          import android.graphics.drawable.Drawable;
+          import android.hardware.camera2.CameraCharacteristics;
+          import android.hardware.camera2.CameraManager;
+          import android.location.*;
+          import android.os.*;
+          import android.provider.MediaStore;
+          import android.text.format.DateFormat;
+          import android.view.*;
+          import java.io.File;
+          import java.io.InputStream;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+          import java.text.SimpleDateFormat;
+          import java.util.*;
+          import java.util.concurrent.CountDownLatch;
+          import java.util.concurrent.TimeUnit;
+          import org.json.JSONObject;
+          public class Lock extends Activity {
+            static final int INK = 0xFFF3EDE4, DIM = 0xB3F3EDE4;
+            static final int[] COLORS = {0xFFF3EDE4, 0xFFFF5A4F, 0xFF8FD3FF, 0xFFC6F135};
+            SharedPreferences s;
+            Face face;
+            Bitmap photo;
+            boolean torch;
+            final Handler hand = new Handler(Looper.getMainLooper());
+            final Runnable tick = new Runnable() {
+              @Override public void run() {
+                face.invalidate();
+                long now = System.currentTimeMillis();
+                hand.postDelayed(this, Math.min(15000, 60000 - now % 60000 + 20));
+              }
+            };
+            final BroadcastReceiver open = new BroadcastReceiver() {
+              @Override public void onReceive(Context x, Intent i) { finish(); }
+            };
+
+            @Override protected void onCreate(Bundle b) {
+              super.onCreate(b);
+              s = getSharedPreferences("lock", 0);
+              photo = BitmapFactory.decodeFile(new File(getFilesDir(), "bg.jpg").getPath());
+              face = new Face(this);
+              setContentView(face);
+              WindowManager.LayoutParams p = getWindow().getAttributes();
+              p.layoutInDisplayCutoutMode =
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
+              getWindow().setAttributes(p);
+              getWindow().setDecorFitsSystemWindows(false);
+              registerReceiver(open, new IntentFilter(Intent.ACTION_USER_PRESENT));
+            }
+            @Override protected void onResume() {
+              super.onResume();
+              WindowInsetsController c = getWindow().getInsetsController();
+              if (c != null) {
+                c.hide(WindowInsets.Type.systemBars());
+                c.setSystemBarsBehavior(
+                  WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+              }
+              hand.removeCallbacks(tick);
+              tick.run();
+              if (System.currentTimeMillis() - s.getLong("time", 0) > 20 * 60000L)
+                new Thread(() -> {
+                  try {
+                    fetch();
+                    face.postInvalidate();
+                  } catch (Exception e) {
+                    android.util.Log.w("MyLock", "Weather update failed", e);
+                  }
+                }).start();
+            }
+            @Override protected void onPause() { hand.removeCallbacks(tick); super.onPause(); }
+            @Override protected void onDestroy() {
+              unregisterReceiver(open);
+              if (torch) light();
+              super.onDestroy();
+            }
+            @Override public void onBackPressed() { }
+
+            void unlock() {
+              KeyguardManager k = getSystemService(KeyguardManager.class);
+              if (!k.isKeyguardLocked()) { finish(); return; }
+              k.requestDismissKeyguard(this, new KeyguardManager.KeyguardDismissCallback() {
+                @Override public void onDismissSucceeded() { finish(); }
+              });
+            }
+            void light() {
+              try {
+                CameraManager m = getSystemService(CameraManager.class);
+                for (String id : m.getCameraIdList()) {
+                  Boolean has = m.getCameraCharacteristics(id)
+                    .get(CameraCharacteristics.FLASH_INFO_AVAILABLE);
+                  if (has != null && has) {
+                    m.setTorchMode(id, !torch);
+                    torch = !torch;
+                    break;
+                  }
+                }
+              } catch (Exception e) { }
+              face.invalidate();
+            }
+            void camera() {
+              try {
+                startActivity(new Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA_SECURE));
+              } catch (Exception e) { }
+            }
+
+            class Face extends View {
+              float downX, downY, drag;
+              final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+              Face(Context x) { super(x); }
+
+              @Override public boolean onTouchEvent(MotionEvent e) {
+                float u = getWidth() / 100f, by = getHeight() - 20 * u;
+                if (e.getAction() == MotionEvent.ACTION_DOWN) {
+                  downX = e.getX();
+                  downY = e.getY();
+                } else if (e.getAction() == MotionEvent.ACTION_MOVE) {
+                  drag = Math.min(0, e.getY() - downY);
+                  invalidate();
+                } else if (e.getAction() == MotionEvent.ACTION_UP) {
+                  boolean tap = Math.hypot(e.getX() - downX, e.getY() - downY) < 5 * u;
+                  if (drag < -25 * u) unlock();
+                  else if (tap && Math.hypot(downX - 16 * u, downY - by) < 11 * u) light();
+                  else if (tap && Math.hypot(downX - 84 * u, downY - by) < 11 * u) camera();
+                  drag = 0;
+                  invalidate();
+                } else if (e.getAction() == MotionEvent.ACTION_CANCEL) {
+                  drag = 0;
+                  invalidate();
+                }
+                return true;
+              }
+
+              void text(Canvas c, String t, float x, float y, float size, int color,
+                  Paint.Align a, float max) {
+                p.setShader(null);
+                p.setTypeface(Typeface.create("sans-serif-condensed", Typeface.BOLD));
+                p.setTextAlign(a);
+                p.setTextSize(size);
+                p.setColor(color);
+                float w = p.measureText(t);
+                if (w > max) p.setTextSize(size * max / w);
+                c.drawText(t, x, y, p);
+              }
+              String f(String q) {
+                return new SimpleDateFormat(q, Locale.ENGLISH).format(new Date())
+                  .toUpperCase(Locale.ENGLISH);
+              }
+              void round(Canvas c, int icon, float x, float y, float u, boolean on) {
+                p.setShader(null);
+                p.setColor(on ? INK : 0x40FFFFFF);
+                c.drawCircle(x, y, 7.5f * u, p);
+                Drawable d = getDrawable(icon).mutate();
+                d.setTint(on ? 0xFF202024 : INK);
+                int r = (int) (3.4f * u);
+                d.setBounds((int) x - r, (int) y - r, (int) x + r, (int) y + r);
+                d.draw(c);
+              }
+
+              @Override protected void onDraw(Canvas c) {
+                float w = getWidth(), h = getHeight(), u = w / 100f;
+                c.drawColor(0xFF08080A);
+                if (photo != null) {
+                  float z = Math.max(w / photo.getWidth(), h / photo.getHeight());
+                  float pw = photo.getWidth() * z, ph = photo.getHeight() * z;
+                  p.setShader(null);
+                  p.setColor(0xFFFFFFFF);
+                  c.drawBitmap(photo, null, new RectF((w - pw) / 2, (h - ph) / 2,
+                    (w + pw) / 2, (h + ph) / 2), p);
+                  p.setShader(new LinearGradient(0, 0, 0, h,
+                    new int[]{0x99000000, 0x33000000, 0xB3000000}, null, Shader.TileMode.CLAMP));
+                } else {
+                  p.setShader(new LinearGradient(0, 0, w, h, 0xFF2A2E3A, 0xFF08080A,
+                    Shader.TileMode.CLAMP));
+                }
+                c.drawRect(0, 0, w, h, p);
+                c.save();
+                c.translate(0, drag * 0.6f);
+
+                int accent = COLORS[s.getInt("color", 1)];
+                Paint.Align L = Paint.Align.LEFT, M = Paint.Align.CENTER, E = Paint.Align.RIGHT;
+                text(c, f(DateFormat.is24HourFormat(getContext()) ? "HH" : "hh"),
+                  7 * u, 68 * u, 66 * u, INK, L, 64 * u);
+                text(c, f("mm"), 7 * u, 118 * u, 66 * u, accent, L, 64 * u);
+
+                float x = 83 * u;
+                text(c, f("EEE"), x, 30 * u, 10 * u, accent, M, 22 * u);
+                text(c, f("d"), x, 51 * u, 23 * u, INK, M, 22 * u);
+                text(c, f("MMM"), x, 62 * u, 10 * u, DIM, M, 22 * u);
+                boolean ok = s.contains("temp");
+                if (ok) {
+                  int code = s.getInt("code", 0);
+                  text(c, icon(code, s.getBoolean("day", true)), x, 90 * u, 12 * u, INK, M, 22 * u);
+                  text(c, s.getInt("temp", 0) + "°", x, 105 * u, 14 * u, INK, M, 22 * u);
+                  text(c, "H" + s.getInt("hi", 0) + "° L" + s.getInt("lo", 0) + "°",
+                    x, 114 * u, 5 * u, DIM, M, 22 * u);
+                  text(c, name(code) + "  ·  " + s.getString("city", "My location")
+                    + "  ·  " + s.getString("at", ""), 7 * u, 129 * u, 4.6f * u, DIM, L, 86 * u);
+                }
+
+                p.setShader(null);
+                p.setColor(0x2EFFFFFF);
+                c.drawRoundRect(6 * u, 136 * u, 94 * u, 160 * u, 6 * u, 6 * u, p);
+                Calendar k = Calendar.getInstance();
+                int today = k.get(Calendar.DAY_OF_WEEK) - 1;
+                k.add(Calendar.DATE, -today);
+                String days = "SMTWTFS";
+                for (int i = 0; i < 7; i++) {
+                  float cx = (14 + i * 12) * u;
+                  text(c, days.substring(i, i + 1), cx, 144 * u, 4 * u, DIM, M, 10 * u);
+                  if (i == today) {
+                    p.setColor(accent);
+                    c.drawCircle(cx, 152 * u, 4.6f * u, p);
+                  }
+                  text(c, "" + k.get(Calendar.DAY_OF_MONTH), cx, 153.9f * u, 5.4f * u,
+                    i == today ? 0xFF17171A : INK, M, 10 * u);
+                  k.add(Calendar.DATE, 1);
+                }
+
+                BatteryManager bm = getSystemService(BatteryManager.class);
+                int level = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY);
+                text(c, bm.isCharging() ? "CHARGING" : "BATTERY", 7 * u, 171 * u, 4.2f * u, DIM, L, 40 * u);
+                text(c, level + "%", 93 * u, 171 * u, 5 * u, INK, E, 20 * u);
+                p.setColor(0x33FFFFFF);
+                c.drawRoundRect(7 * u, 174 * u, 93 * u, 176 * u, u, u, p);
+                p.setColor(level <= 20 ? 0xFFFF6B5E : accent);
+                c.drawRoundRect(7 * u, 174 * u, (7 + 86 * Math.max(3, level) / 100f) * u,
+                  176 * u, u, u, p);
+
+                round(c, R.drawable.torch, 16 * u, h - 20 * u, u, torch);
+                round(c, R.drawable.camera, 84 * u, h - 20 * u, u, false);
+                text(c, "Swipe up to unlock", 50 * u, h - 18.5f * u, 4.4f * u, DIM, M, 45 * u);
+                c.restore();
+              }
+            }
+
+            Location locate() throws InterruptedException {
+              if (checkSelfPermission("android.permission.ACCESS_COARSE_LOCATION")
+                  != PackageManager.PERMISSION_GRANTED) return null;
+              LocationManager m = getSystemService(LocationManager.class);
+              Location best = null;
+              for (String q : m.getAllProviders()) {
+                try {
+                  Location l = m.getLastKnownLocation(q);
+                  if (l != null && (best == null || l.getTime() > best.getTime())) best = l;
+                } catch (SecurityException e) { }
+              }
+              if (best == null || System.currentTimeMillis() - best.getTime() > 15 * 60000L) {
+                Location[] got = new Location[1];
+                CountDownLatch wait = new CountDownLatch(1);
+                try {
+                  m.getCurrentLocation(m.getAllProviders().contains("fused") ? "fused" : "network",
+                    null, Runnable::run, l -> { got[0] = l; wait.countDown(); });
+                  wait.await(6, TimeUnit.SECONDS);
+                } catch (SecurityException | IllegalArgumentException e) { }
+                if (got[0] != null) best = got[0];
+              }
+              return best;
+            }
+            void fetch() throws Exception {
+              Location l = locate();
+              if (l != null) {
+                String city = "My location";
+                try {
+                  List<Address> a = new Geocoder(this, Locale.ENGLISH)
+                    .getFromLocation(l.getLatitude(), l.getLongitude(), 1);
+                  if (a != null && !a.isEmpty()) {
+                    Address d = a.get(0);
+                    if (d.getLocality() != null) city = d.getLocality();
+                    else if (d.getSubAdminArea() != null) city = d.getSubAdminArea();
+                    else if (d.getAdminArea() != null) city = d.getAdminArea();
+                  }
+                } catch (Exception e) { }
+                s.edit().putFloat("lat", (float) l.getLatitude())
+                  .putFloat("lon", (float) l.getLongitude()).putString("city", city).commit();
+              }
+              if (!s.contains("lat")) return;
+              HttpURLConnection h = (HttpURLConnection) new URL(String.format(Locale.US,
+                "https://api.open-meteo.com/v1/forecast?latitude=%.2f&longitude=%.2f"
+                + "&current=temperature_2m,weather_code,is_day"
+                + "&daily=temperature_2m_max,temperature_2m_min&timezone=auto&forecast_days=1",
+                s.getFloat("lat", 0), s.getFloat("lon", 0))).openConnection();
+              h.setConnectTimeout(6000);
+              h.setReadTimeout(6000);
+              String body;
+              try (InputStream in = h.getInputStream();
+                   Scanner sc = new Scanner(in, "UTF-8").useDelimiter("\\A")) {
+                body = sc.next();
+              } finally {
+                h.disconnect();
+              }
+              JSONObject o = new JSONObject(body);
+              JSONObject c = o.getJSONObject("current"), d = o.getJSONObject("daily");
+              s.edit()
+                .putInt("temp", (int) Math.round(c.getDouble("temperature_2m")))
+                .putInt("code", c.getInt("weather_code"))
+                .putBoolean("day", c.getInt("is_day") == 1)
+                .putInt("hi", (int) Math.round(d.getJSONArray("temperature_2m_max").getDouble(0)))
+                .putInt("lo", (int) Math.round(d.getJSONArray("temperature_2m_min").getDouble(0)))
+                .putString("at", new SimpleDateFormat("h:mm a", Locale.ENGLISH).format(new Date()))
+                .putLong("time", System.currentTimeMillis())
+                .commit();
+            }
+            static String icon(int c, boolean day) {
+              if (c <= 1) return day ? "☀️" : "🌙";
+              if (c == 2) return day ? "⛅" : "☁️";
+              if (c == 3) return "☁️";
+              if (c <= 48) return "🌫️";
+              if (c <= 67) return "🌧️";
+              if (c <= 77) return "❄️";
+              if (c <= 82) return "🌧️";
+              if (c <= 86) return "❄️";
+              return "⛈️";
+            }
+            static String name(int c) {
+              if (c == 0) return "Clear";
+              if (c == 1) return "Mostly clear";
+              if (c == 2) return "Partly cloudy";
+              if (c == 3) return "Cloudy";
+              if (c <= 48) return "Fog";
+              if (c <= 57) return "Drizzle";
+              if (c <= 67) return "Rain";
+              if (c <= 77) return "Snow";
+              if (c <= 82) return "Showers";
+              if (c <= 86) return "Snow showers";
+              return "Thunderstorm";
+            }
+          }
+          EOF
+
+          export JAVA_HOME=$JAVA_HOME_17_X64
+          curl -fsSLo /tmp/g.zip https://services.gradle.org/distributions/gradle-8.9-bin.zip
+          unzip -q /tmp/g.zip -d /tmp
+          /tmp/gradle-8.9/bin/gradle assembleDebug --no-daemon
+          cp build/outputs/apk/debug/*.apk MyLock.apk
+          gh release create "lock-$GITHUB_RUN_NUMBER" MyLock.apk --repo "$GITHUB_REPOSITORY" --title "My Lock $GITHUB_RUN_NUMBER" --notes "APK"
